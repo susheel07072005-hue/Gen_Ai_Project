@@ -1,0 +1,14 @@
+Unit 1: Introduction to Machine Learning
+Definition of machine learning; supervised, unsupervised and reinforcement learning; training, validation and test sets; overfitting and underfitting; bias-variance tradeoff.
+
+Unit 2: Linear and Logistic Regression
+Linear regression fits a line by minimising mean squared error; gradient descent updates weights using the gradient of the loss; learning rate controls step size; logistic regression uses the sigmoid function to output class probabilities; regularisation with L1 and L2 penalties reduces overfitting.
+
+Unit 3: Decision Trees and Ensembles
+Decision trees split data using information gain or Gini impurity; pruning controls tree depth; random forests average many trees trained on bootstrap samples; boosting trains models sequentially to correct earlier errors.
+
+Unit 4: Neural Networks
+Neurons compute a weighted sum followed by an activation function; backpropagation computes gradients layer by layer using the chain rule; ReLU, sigmoid and tanh activations; dropout and early stopping prevent overfitting.
+
+Unit 5: Evaluation and Model Selection
+Accuracy, precision, recall and F1 score; confusion matrix; ROC curve and AUC; k-fold cross-validation estimates generalisation; hyperparameter tuning with grid search.

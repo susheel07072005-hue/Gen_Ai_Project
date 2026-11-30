@@ -1,0 +1,10 @@
+streamlit>=1.40
+pydantic>=2.6
+pandas
+scipy
+numpy
+python-dotenv
+tzdata
+google-genai
+anthropic
+pytest
