@@ -1,0 +1,4 @@
+question_id,student,answer,human1,human2
+1,S001,"Linear regression fits a line by minimising mean squared error. Gradient descent updates weights using the gradient of the loss. The learning rate controls step size.",8,
+1,S002,"Linear regression fits a line through the data. Gradient descent changes the weights step by step.",4.5,
+1,S003,"Regression is an important machine learning topic used widely in industry.",1,

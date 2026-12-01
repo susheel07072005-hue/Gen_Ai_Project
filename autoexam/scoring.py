@@ -61,11 +61,15 @@ def score_answer(
     answer: str,
     max_marks: float,
     verify: bool = True,
+    min_overlap: float = 0.8,
+    min_words: int = MIN_EVIDENCE_WORDS,
 ) -> tuple[float, list[dict]]:
     """Return (marks, per-point details).
 
     rubric: [{"point": str, "weight": int}, ...]
     matches: {1-based index: {"status": str, "evidence": str}}
+    min_overlap / min_words: how strict evidence verification is. Exposed so the
+    same model labels can be rescored at several thresholds without new requests.
     """
     total_w = sum(p["weight"] for p in rubric)
     if total_w <= 0:
@@ -76,7 +80,8 @@ def score_answer(
         m = matches.get(i, {"status": "missing", "evidence": ""})
         llm_status = m["status"]
         status = llm_status
-        if verify and status != "missing" and not evidence_ok(answer, m.get("evidence", "")):
+        if verify and status != "missing" and not evidence_ok(
+                answer, m.get("evidence", ""), min_overlap, min_words):
             status = "missing"
         credit = CREDIT[status]
         earned += p["weight"] * credit

@@ -2,3 +2,6 @@
 data/*.sqlite
 __pycache__/
 .pytest_cache/
+experiments/results/
+experiments/answers.csv
+experiments/injected.csv

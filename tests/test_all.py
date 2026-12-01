@@ -274,3 +274,106 @@ def test_repeated_and_unknown_point_indices_are_flagged(tmp_path):
     assert any("more than once" in f for f in res.flags)
     assert any("not in the rubric" in f for f in res.flags)
     assert any("skipped" in f for f in res.flags)        # point 2 was never judged
+
+
+# ---------- threshold threading ----------
+def test_thresholds_change_scoring_without_new_calls():
+    """The same labels rescored at a stricter threshold lose credit."""
+    rub = [{"point": "a", "weight": 1}]
+    ans = "gradient descent updates the weights of the model"
+    # 4 of these 6 words occur in the answer in order, so the ratio is 0.67
+    m = {1: {"status": "covered",
+             "evidence": "gradient descent updates model weights quickly"}}
+    lenient, _ = score_answer(rub, m, ans, 10, True, min_overlap=0.6)
+    strict, _ = score_answer(rub, m, ans, 10, True, min_overlap=0.8)
+    assert lenient == 10 and strict == 0
+
+
+def test_min_words_is_adjustable():
+    ans = "sigmoid function"
+    assert not evidence_ok(ans, "sigmoid function")             # default needs 3 words
+    assert evidence_ok(ans, "sigmoid function", min_words=2)
+
+
+# ---------- cache bypass ----------
+class _CountingProvider(Provider):
+    name = "counting"
+    metered = False
+
+    def __init__(self):
+        self.calls = 0
+
+    def generate(self, model, system, prompt, schema, temperature):
+        self.calls += 1
+        return Summary(key_points=[f"call {self.calls}"])
+
+
+def test_force_bypasses_the_cache(tmp_path):
+    p = _CountingProvider()
+    llm = LLM(p, db_path=tmp_path / "c.sqlite")
+    llm.call("s", "p", Summary)
+    llm.call("s", "p", Summary)                 # served from cache
+    assert p.calls == 1 and llm.stats["cache_hits"] == 1
+    out = llm.call("s", "p", Summary, force=True)
+    assert p.calls == 2 and out.key_points == ["call 2"]
+    assert llm.call("s", "p", Summary).key_points == ["call 2"]   # cache was refreshed
+
+
+# ---------- export ----------
+def _fake_eval():
+    return {"id": 7, "question_id": 1, "student": "S001", "question": "Q?",
+            "auto_marks": 5.0, "human1": 6.0, "human2": None, "max_marks": 10.0,
+            "used_summary": 1, "flags": ["one flag"], "created": "now",
+            "details": [
+                {"index": 1, "point": "a", "weight": 3, "llm_status": "covered",
+                 "status": "covered", "evidence": "quoted text here", "credit": 1.0},
+                {"index": 2, "point": "b", "weight": 2, "llm_status": "covered",
+                 "status": "missing", "evidence": "made up", "credit": 0.0},
+                {"index": 3, "point": "c", "weight": 1, "llm_status": "missing",
+                 "status": "missing", "evidence": "", "credit": 0.0}]}
+
+
+def test_export_rows_and_downgrade_rate():
+    from autoexam.export import (ANSWER_COLUMNS, POINT_COLUMNS, answer_rows,
+                                 downgrade_rate, point_rows, to_csv)
+    e = [_fake_eval()]
+    a = answer_rows(e)
+    assert len(a) == 1 and a[0]["n_flags"] == 1 and a[0]["used_summary"] is True
+    p = point_rows(e)
+    assert len(p) == 3
+    assert [r["downgraded"] for r in p] == [False, True, False]
+    d = downgrade_rate(e)
+    assert d["model_credited"] == 2 and d["downgraded"] == 1 and d["downgrade_rate"] == 0.5
+    csv_text = to_csv(p, POINT_COLUMNS)
+    assert csv_text.splitlines()[0] == ",".join(POINT_COLUMNS)
+    assert len(csv_text.strip().splitlines()) == 4
+    assert to_csv([], ANSWER_COLUMNS).strip() == ",".join(ANSWER_COLUMNS)
+
+
+def test_db_roundtrips_flags(tmp_path):
+    from autoexam.evaluator import EvalResult
+    d = DB(tmp_path / "x.sqlite")
+    qid = d.add_question("C", "T", "Q", "Understand", 10,
+                         [{"point": "a", "weight": 1}], status="approved")
+    res = EvalResult(5.0, 10.0, [], "fb", None, 1, ["flag one", "flag two"])
+    eid = d.add_evaluation(qid, "S1", "ans", res, True)
+    assert d.list_evaluations("C")[0]["flags"] == ["flag one", "flag two"]
+    assert eid > 0
+
+
+# ---------- ui helpers escape untrusted text ----------
+def test_ui_escapes_html_in_untrusted_text():
+    from autoexam import ui
+    nasty = '<img src=x onerror="alert(1)">'
+    card = ui.point_card({"index": 1, "point": nasty, "weight": 1, "llm_status": "covered",
+                          "status": "covered", "evidence": nasty, "credit": 1.0})
+    assert "<img" not in card and "&lt;img" in card
+    assert "onerror=\"alert(1)\"" not in card
+    paper = ui.question_paper_html([{"question": nasty, "max_marks": 10}])
+    assert "<img" not in paper
+    assert "<script" not in ui.badge("<script>", "draft")
+
+
+def test_ui_score_banner_handles_zero_max():
+    from autoexam import ui
+    assert "width:0.0%" in ui.score_banner(0, 0)

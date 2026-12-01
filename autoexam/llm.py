@@ -213,9 +213,12 @@ class LLM:
 
     # ---- main entry ---------------------------------------------------
     def call(self, system: str, prompt: str, schema: type[BaseModel],
-             temperature: float = 0.2) -> BaseModel:
+             temperature: float = 0.2, force: bool = False) -> BaseModel:
+        """Run one request. `force=True` skips the cache *read* so a fresh answer is
+        generated (it still costs quota, and the new answer replaces the cached one)."""
         key = self._key(system, prompt, schema, temperature)
-        row = self.db.execute("SELECT response FROM cache WHERE key=?", (key,)).fetchone()
+        row = None if force else self.db.execute(
+            "SELECT response FROM cache WHERE key=?", (key,)).fetchone()
         if row:
             try:
                 out = schema.model_validate_json(row[0])

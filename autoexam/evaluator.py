@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from . import prompts
 from .llm import LLM
 from .schemas import Evaluation, Summary
-from .scoring import score_answer
+from .scoring import MIN_EVIDENCE_WORDS, score_answer
 
 
 @dataclass
@@ -29,11 +29,17 @@ def evaluate_answer(
     answer: str,
     use_summary: bool = True,
     verify_evidence: bool = True,
+    min_overlap: float = 0.8,
+    min_words: int = MIN_EVIDENCE_WORDS,
 ) -> EvalResult:
+    """Evaluate one answer. `min_overlap` and `min_words` set how strict evidence
+    verification is; both are passed straight to the scorer so the same labels can
+    be rescored at other thresholds from cache, costing no further requests."""
     flags: list[str] = []
     if not answer.strip():
         rub = question["rubric"]
-        marks, details = score_answer(rub, {}, "", question["max_marks"], verify_evidence)
+        marks, details = score_answer(rub, {}, "", question["max_marks"], verify_evidence,
+                                      min_overlap, min_words)
         return EvalResult(marks, question["max_marks"], details, "No answer was written.",
                           None, 0, ["empty answer"])
 
@@ -66,7 +72,8 @@ def evaluate_answer(
         flags.append(f"model returned point number(s) {unknown} that are not in the rubric; ignored")
 
     marks, details = score_answer(question["rubric"], matches, answer,
-                                  question["max_marks"], verify_evidence)
+                                  question["max_marks"], verify_evidence,
+                                  min_overlap, min_words)
 
     dropped = [d["index"] for d in details if d["llm_status"] != d["status"]]
     if dropped:
