@@ -8,7 +8,8 @@ from __future__ import annotations
 import re
 
 from .llm import Provider
-from .schemas import Evaluation, GeneratedQuestion, PointMatch, RubricPoint, Summary
+from .schemas import (Evaluation, GeneratedQuestion, PointMatch, RubricPoint,
+                      Summary, Transcription)
 
 STOP = set(
     "a an the of and or to in on for is are was were be by with as at that this it its from "
@@ -38,13 +39,23 @@ class MockProvider(Provider):
     name = "mock"
     metered = False
 
-    def generate(self, model, system, prompt, schema, temperature):
+    def generate(self, model, system, prompt, schema, temperature, images=None):
+        if schema.__name__ == "Transcription":
+            return self._transcription(images)
         handler = {
             "GeneratedQuestion": self._question,
             "Summary": self._summary,
             "Evaluation": self._evaluation,
         }[schema.__name__]
         return handler(prompt)
+
+    @staticmethod
+    def _transcription(images) -> Transcription:
+        n = len(images or [])
+        return Transcription(
+            text=f"[MOCK TRANSCRIPTION of {n} image(s)] The mock provider cannot read "
+                 "handwriting. Switch Provider to gemini or claude to transcribe a real photo.",
+            unclear=[])
 
     def _question(self, prompt: str) -> GeneratedQuestion:
         title = _between(prompt, "TOPIC:", "\n")
@@ -55,7 +66,8 @@ class MockProvider(Provider):
             phrases = (phrases + [title, f"{title} basics"])[:2]
         weights = [3, 2, 2, 1, 1]
         return GeneratedQuestion(
-            question=f"Explain {title}, covering its key concepts.",
+            question=f"[MOCK - not a real exam question] Explain {title}, "
+                     "covering its key concepts.",
             bloom_level="Understand",
             rubric=[RubricPoint(point=p, weight=weights[i]) for i, p in enumerate(phrases)],
         )

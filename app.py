@@ -14,7 +14,7 @@ try:
 except Exception:
     pass
 
-from autoexam import ui
+from autoexam import prompts, ui
 from autoexam.db import DB
 from autoexam.evaluator import evaluate_answer
 from autoexam.export import (ANSWER_COLUMNS, POINT_COLUMNS, answer_rows,
@@ -22,6 +22,7 @@ from autoexam.export import (ANSWER_COLUMNS, POINT_COLUMNS, answer_rows,
 from autoexam.generator import generate_questions
 from autoexam.llm import DEFAULT_MODELS, BudgetExceeded, LLMError, make_llm
 from autoexam.metrics import compare
+from autoexam.schemas import Transcription
 from autoexam.syllabus import parse_syllabus
 
 st.set_page_config(page_title="AutoExam", page_icon="📝", layout="wide")
@@ -123,6 +124,13 @@ with tab1:
                         unsafe_allow_html=True)
         else:
             st.markdown(ui.badge(f"{len(topics)} topics", "approved"), unsafe_allow_html=True)
+            if len(topics) == 1 and len(text) > 600:
+                st.warning(
+                    "The whole syllabus became a single topic, so no unit headings were "
+                    "recognised. A heading needs a unit number — \"Unit 2: Trees\", "
+                    "\"Module II - Trees\", \"Chapter 3 Trees\" — or a separator straight "
+                    "after the word, as in \"Unit: Trees\". Without headings, topics are "
+                    "split on blank lines instead.", icon="⚠️")
             st.dataframe(
                 pd.DataFrame([{"#": t.id, "Topic": t.title, "Characters": len(t.text)}
                               for t in topics]),
@@ -134,12 +142,29 @@ with tab1:
         st.divider()
         st.subheader("Generate questions")
         c1, c2, c3 = st.columns([2, 1, 1])
-        n = c1.slider("How many questions", 1, len(topics), min(3, len(topics)),
-                      help="One request each. Topics are picked evenly across the syllabus.")
+        if len(topics) == 1:
+            # st.slider rejects min == max, so there is nothing to choose here.
+            n = 1
+            c1.number_input("How many questions", 1, 1, 1, disabled=True,
+                            help="Only one topic was found, so one question.")
+        else:
+            n = c1.slider("How many questions", 1, len(topics), min(3, len(topics)),
+                          help="One request each. Topics are picked evenly "
+                               "across the syllabus.")
         marks = c2.number_input("Marks per question", 1, 25, 10)
         force = c3.toggle("Ignore cache", value=False,
                           help="Ask the model again instead of reusing the stored "
                                "draft, to get a different question. Costs a request.")
+        blooms = st.multiselect(
+            "Cognitive levels to cycle through", prompts.BLOOM_LEVELS,
+            default=["Understand", "Apply", "Analyze"],
+            help="Questions take these levels in turn, so the paper is not all recall.")
+
+        if provider == "mock":
+            st.error("Provider is **mock**: questions will be stitched together from the "
+                     "syllabus wording by an offline keyword matcher, not written by a "
+                     "model. Switch to gemini or claude in the sidebar for real questions.",
+                     icon="🚫")
 
         left_today = llm_status.remaining() if llm_status else None
         if left_today is not None and n > left_today:
@@ -154,7 +179,7 @@ with tab1:
                 qs = generate_questions(
                     llm, course, topics, int(n), int(marks),
                     lambda i, tot, t: bar.progress(i / tot, text=f"{i}/{tot} · {t}"),
-                    force=force)
+                    force=force, blooms=blooms or None)
                 for q in qs:
                     db.add_question(course, q["topic"], q["question"], q["bloom"],
                                     q["max_marks"], q["rubric"])
@@ -248,13 +273,63 @@ with tab3:
                             f"&nbsp;{ui.badge('weight ' + str(p['weight']), 'neutral')}",
                             unsafe_allow_html=True)
 
-        c1, c2 = st.columns([1, 3])
-        student = c1.text_input("Student ID", "S001",
+        student = st.text_input("Student ID", "S001",
                                 help="Use an opaque identifier, never a real name.")
-        ans = c2.text_area("Student answer", height=180,
+
+        ANS_KEY = "answer_text"
+        st.session_state.setdefault(ANS_KEY, "")
+        mode = st.radio("How is the answer supplied?",
+                        ["Type or paste", "Photo of handwriting"],
+                        horizontal=True, label_visibility="collapsed")
+
+        if mode == "Photo of handwriting":
+            with st.container(border=True):
+                pc1, pc2 = st.columns(2)
+                with pc1:
+                    cam = st.camera_input("Take a photo of the answer sheet")
+                with pc2:
+                    ups = st.file_uploader(
+                        "…or upload photos — several pages allowed",
+                        type=["png", "jpg", "jpeg", "webp"], accept_multiple_files=True)
+                images: list[tuple[bytes, str]] = []
+                if cam is not None:
+                    images.append((cam.getvalue(), cam.type or "image/jpeg"))
+                for u in ups or []:
+                    images.append((u.getvalue(), u.type or "image/jpeg"))
+
+                if images:
+                    st.caption(f"{len(images)} image(s) ready · reading them costs 1 request")
+                    if st.button("Read the handwriting", type="secondary",
+                                 disabled=llm_status is None):
+                        with st.status("Reading the handwriting…", expanded=False) as s_:
+                            try:
+                                tr = get_llm().call(
+                                    prompts.TRANSCRIBE_SYSTEM,
+                                    prompts.transcribe_prompt(q["question"]),
+                                    Transcription, images=images)
+                                st.session_state[ANS_KEY] = tr.text
+                                st.session_state["unclear"] = tr.unclear
+                                s_.update(label="Transcribed", state="complete")
+                                st.rerun()
+                            except (BudgetExceeded, LLMError) as e:
+                                s_.update(label="Could not read the photo", state="error")
+                                st.error(str(e))
+                else:
+                    st.caption("Take or upload a photo to transcribe it.")
+
+            unclear = st.session_state.get("unclear") or []
+            if unclear:
+                st.warning("Words the model could not read — check these against the page: "
+                           + ", ".join(unclear[:12]), icon="⚠️")
+            if st.session_state[ANS_KEY]:
+                st.info("Check the transcription below and correct it before marking. "
+                        "Marks depend on the student's exact words, so a misread word can "
+                        "cost a rubric point.", icon="📝")
+
+        ans = st.text_area("Student answer", key=ANS_KEY, height=180,
                            placeholder="Paste the student's answer here…")
 
-        o1, o2, o3 = st.columns([1, 1, 1])
+        o1, o2, o3 = st.columns(3)
         use_sum = o1.toggle("Summarise first", True,
                             help="Costs one extra request. Condition C2 in the experiment.")
         verify = o2.toggle("Verify evidence", True,

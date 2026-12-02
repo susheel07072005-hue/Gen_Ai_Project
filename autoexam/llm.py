@@ -36,7 +36,9 @@ class Provider:
     metered = True  # counts against the daily budget
 
     def generate(self, model: str, system: str, prompt: str,
-                 schema: type[BaseModel], temperature: float) -> BaseModel:
+                 schema: type[BaseModel], temperature: float,
+                 images: list[tuple[bytes, str]] | None = None) -> BaseModel:
+        """`images` is a list of (bytes, mime_type) for providers that read pictures."""
         raise NotImplementedError
 
 
@@ -54,12 +56,14 @@ class GeminiProvider(Provider):
         # 60 s cap so a stalled connection fails loudly instead of hanging forever
         self.client = genai.Client(api_key=key, http_options=types.HttpOptions(timeout=60_000))
 
-    def generate(self, model, system, prompt, schema, temperature):
+    def generate(self, model, system, prompt, schema, temperature, images=None):
         from google.genai import types
 
+        contents = [types.Part.from_bytes(data=b, mime_type=m)
+                    for b, m in (images or [])] + [prompt]
         resp = self.client.models.generate_content(
             model=model,
-            contents=prompt,
+            contents=contents,
             config=types.GenerateContentConfig(
                 system_instruction=system,
                 temperature=temperature,
@@ -83,13 +87,21 @@ class ClaudeProvider(Provider):
             raise RuntimeError("Set ANTHROPIC_API_KEY.")
         self.client = anthropic.Anthropic(api_key=key)
 
-    def generate(self, model, system, prompt, schema, temperature):
+    def generate(self, model, system, prompt, schema, temperature, images=None):
+        import base64
+
+        content: list[dict] = [
+            {"type": "image",
+             "source": {"type": "base64", "media_type": m,
+                        "data": base64.b64encode(b).decode()}}
+            for b, m in (images or [])]
+        content.append({"type": "text", "text": prompt})
         resp = self.client.messages.create(
             model=model,
             max_tokens=2000,
             temperature=temperature,
             system=system,
-            messages=[{"role": "user", "content": prompt}],
+            messages=[{"role": "user", "content": content}],
             tools=[{
                 "name": "emit",
                 "description": "Return the result in the required structure.",
@@ -199,6 +211,20 @@ class LLM:
             self.db.commit()
 
     @staticmethod
+    def _is_overloaded(text: str) -> bool:
+        """Capacity problem at the provider: the model never ran, so no quota was spent.
+
+        Gemini returns 503 UNAVAILABLE when a model is busy. Counting those attempts
+        against the daily budget would spend a free tier on someone else's traffic.
+        """
+        head, body = text[:80].upper(), text.upper()
+        if any(c in head for c in ("503", "502", "504")):
+            return True
+        if "500" in head and "INTERNAL" in body:
+            return True
+        return any(w in body for w in ("UNAVAILABLE", "OVERLOADED", "HIGH DEMAND"))
+
+    @staticmethod
     def _is_fatal(text: str) -> bool:
         """Config errors that retrying cannot fix (bad model name, bad key, bad schema)."""
         return bool(re.search(r"\b(400|401|403|404)\b", text[:60])) or any(
@@ -206,17 +232,22 @@ class LLM:
                                 "INVALID_ARGUMENT", "API key not valid"))
 
     # ---- cache --------------------------------------------------------
-    def _key(self, system, prompt, schema, temperature) -> str:
-        raw = "\x1f".join([self.provider.name, self.model, schema.__name__,
-                           str(temperature), system, prompt])
-        return hashlib.sha256(raw.encode()).hexdigest()
+    def _key(self, system, prompt, schema, temperature, images=None) -> str:
+        parts = [self.provider.name, self.model, schema.__name__,
+                 str(temperature), system, prompt]
+        for b, m in (images or []):
+            parts.append(m + ":" + hashlib.sha256(b).hexdigest())
+        return hashlib.sha256("\x1f".join(parts).encode()).hexdigest()
 
     # ---- main entry ---------------------------------------------------
     def call(self, system: str, prompt: str, schema: type[BaseModel],
-             temperature: float = 0.2, force: bool = False) -> BaseModel:
+             temperature: float = 0.2, force: bool = False,
+             images: list[tuple[bytes, str]] | None = None) -> BaseModel:
         """Run one request. `force=True` skips the cache *read* so a fresh answer is
-        generated (it still costs quota, and the new answer replaces the cached one)."""
-        key = self._key(system, prompt, schema, temperature)
+        generated (it still costs quota, and the new answer replaces the cached one).
+        `images` are (bytes, mime_type) pairs sent to a vision-capable model; the same
+        picture with the same prompt is cached like any other request."""
+        key = self._key(system, prompt, schema, temperature, images)
         row = None if force else self.db.execute(
             "SELECT response FROM cache WHERE key=?", (key,)).fetchone()
         if row:
@@ -231,7 +262,13 @@ class LLM:
         for attempt in range(self.max_retries + 1):
             self._reserve()
             try:
-                out = self.provider.generate(self.model, system, prompt, schema, temperature)
+                if images:
+                    out = self.provider.generate(self.model, system, prompt, schema,
+                                                 temperature, images=images)
+                else:
+                    # positional-only call, so a provider written before images still works
+                    out = self.provider.generate(self.model, system, prompt, schema,
+                                                 temperature)
                 self.stats["live_calls"] += 1
                 self.db.execute(
                     "INSERT OR REPLACE INTO cache(key, response, created) VALUES(?,?,?)",
@@ -241,20 +278,32 @@ class LLM:
                 return out
             except BudgetExceeded:
                 raise
-            except Exception as e:  # rate limit, bad JSON, network
+            except Exception as e:  # rate limit, capacity, bad JSON, network
                 last = e
                 text = str(e)
                 if self._is_fatal(text):
                     self._refund()  # no quota was used
                     raise LLMError(f"Request rejected (not retried): {text[:400]}")
+                overloaded = self._is_overloaded(text)
+                if overloaded:
+                    self._refund()  # the model never ran; do not charge the budget
                 if attempt == self.max_retries:
                     break
                 if "429" in text or "RESOURCE_EXHAUSTED" in text:
                     if "per day" in text.lower() or "PerDay" in text:
                         raise BudgetExceeded(f"Provider says daily quota is gone: {text[:200]}")
                     self._sleep(30 * (attempt + 1))
+                elif overloaded:
+                    self._sleep(10 * (attempt + 1))  # a capacity spike needs longer
                 else:
                     self._sleep(2 ** (attempt + 1))
+
+        if self._is_overloaded(str(last)):
+            raise LLMError(
+                f"The model is busy at Google's end, not out of quota: it answered "
+                f"503 UNAVAILABLE on all {self.max_retries + 1} attempts. No requests "
+                f"were charged to your daily budget. Wait a minute and try again, or "
+                f"put a different model name in the sidebar. Details: {str(last)[:200]}")
         raise LLMError(f"LLM call failed after {self.max_retries + 1} attempts: {last}")
 
 

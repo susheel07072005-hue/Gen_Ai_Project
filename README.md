@@ -7,9 +7,31 @@ summarised, matched to the rubric with quoted evidence, scored by code, compared
 ```bash
 pip install -r requirements.txt
 cp .env.example .env        # add GEMINI_API_KEY from aistudio.google.com
-python -m pytest -q         # 34 tests, no quota used
+python -m pytest -q         # 47 tests, no quota used
 streamlit run app.py        # start with Provider = mock, then switch to gemini
 ```
+
+## Answers from a photo
+In the Evaluate tab, switch the answer input to **Photo of handwriting**, take a photo or
+upload page images, and press **Read the handwriting**. A vision model transcribes the page
+verbatim into the answer box, where you correct it before marking.
+
+* Costs 1 request per transcription; the same photo with the same question is cached.
+* Needs `gemini` or `claude`. The mock cannot read handwriting and says so.
+* Words it cannot read come back as `[?]` and are listed above the box.
+* **Always read the transcription before marking.** Marks depend on the student's exact
+  words, so a misread word can cost a rubric point.
+* Instructions written on the page are transcribed, never obeyed.
+
+## Question quality
+Questions are written at a requested Bloom level, which cycles across the paper, and the
+model is given the whole syllabus outline as context. The prompt rejects questions that
+merely restate the topic title, and requires rubric points to be full statements rather
+than phrases copied from the syllabus.
+
+If generated questions look like "Explain <topic title>, covering its key concepts", the
+provider is set to **mock**. That is the offline keyword matcher, not a model. Mock output
+is now prefixed `[MOCK]` so it cannot be mistaken for a real question.
 
 ## Free-tier rules built in
 Gemini free tier (as shown in AI Studio): about 20 requests/day, 5/minute per model.
@@ -19,6 +41,11 @@ Gemini free tier (as shown in AI Studio): about 20 requests/day, 5/minute per mo
 - Quota day is Pacific time; it resets at midnight Pacific (about 12:30 pm IST).
 - Free-tier prompts may be used by Google to improve products: use only syllabus text and
   consented or synthetic answers.
+
+## When Gemini says 503
+`503 UNAVAILABLE ... high demand` is Google's capacity, not your quota. Those attempts are
+retried with a longer wait and **refunded**, so they do not spend your daily budget, and the
+error says so. Wait a minute, or type a different model name in the sidebar.
 
 ## Request cost
 | Action | Requests |

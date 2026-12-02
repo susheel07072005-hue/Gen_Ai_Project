@@ -32,3 +32,11 @@ class PointMatch(BaseModel):
 class Evaluation(BaseModel):
     matches: list[PointMatch]
     feedback: str = Field(description="2-3 sentences of feedback addressed to the student")
+
+
+class Transcription(BaseModel):
+    text: str = Field(description="The handwriting copied out verbatim, mistakes and all")
+    unclear: list[str] = Field(
+        default_factory=list,
+        description="Best guesses for words written as [?] in the text",
+    )

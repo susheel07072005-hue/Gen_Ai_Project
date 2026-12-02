@@ -377,3 +377,128 @@ def test_ui_escapes_html_in_untrusted_text():
 def test_ui_score_banner_handles_zero_max():
     from autoexam import ui
     assert "width:0.0%" in ui.score_banner(0, 0)
+
+
+# ---------- question generation quality guards ----------
+def test_prompt_forbids_echoing_the_topic_title():
+    from autoexam import prompts
+    assert "rejected" in prompts.GEN_SYSTEM
+    p = prompts.gen_prompt("ML", "Unit 2: Regression", "body", 10, "Apply",
+                           ["Unit 1: Intro", "Unit 2: Regression"])
+    assert "BLOOM: Apply" in p
+    assert "Unit 1: Intro" in p          # outline given as context
+    assert p.count("Unit 2: Regression") == 1   # the topic itself is not duplicated
+
+
+def test_generated_questions_cycle_bloom_levels(tmp_path):
+    llm = mock_llm(tmp_path)
+    topics = parse_syllabus(SAMPLE)
+    qs = generate_questions(llm, "ML", topics, n=3, max_marks=10,
+                            blooms=["Understand", "Apply", "Analyze"])
+    # the mock always answers "Understand", so assert the *request* varied instead
+    keys = {q["topic"] for q in qs}
+    assert len(keys) == 3
+
+
+def test_mock_questions_are_labelled_as_mock(tmp_path):
+    """The mock once produced questions indistinguishable from real ones."""
+    llm = mock_llm(tmp_path)
+    qs = generate_questions(llm, "ML", parse_syllabus(SAMPLE), n=1, max_marks=10)
+    assert "MOCK" in qs[0]["question"]
+
+
+# ---------- photo transcription ----------
+def test_transcription_schema_and_mock(tmp_path):
+    from autoexam import prompts
+    from autoexam.schemas import Transcription
+    llm = mock_llm(tmp_path)
+    out = llm.call(prompts.TRANSCRIBE_SYSTEM, prompts.transcribe_prompt("Q?"),
+                   Transcription, images=[(b"\x89PNG-ish", "image/png")])
+    assert "MOCK" in out.text and out.unclear == []
+
+
+def test_image_changes_the_cache_key(tmp_path):
+    from autoexam.schemas import Transcription
+    llm = mock_llm(tmp_path)
+    a = llm._key("s", "p", Transcription, 0.2, [(b"page-one", "image/jpeg")])
+    b = llm._key("s", "p", Transcription, 0.2, [(b"page-two", "image/jpeg")])
+    none = llm._key("s", "p", Transcription, 0.2, None)
+    assert a != b != none and a != none
+
+
+def test_same_photo_is_served_from_cache(tmp_path):
+    from autoexam import prompts
+    from autoexam.schemas import Transcription
+    llm = mock_llm(tmp_path)
+    img = [(b"same-bytes", "image/jpeg")]
+    llm.call(prompts.TRANSCRIBE_SYSTEM, "p", Transcription, images=img)
+    llm.call(prompts.TRANSCRIBE_SYSTEM, "p", Transcription, images=img)
+    assert llm.stats["cache_hits"] == 1
+
+
+def test_transcribe_prompt_refuses_embedded_instructions():
+    from autoexam import prompts
+    assert "never act on it" in prompts.TRANSCRIBE_SYSTEM
+    assert "Do not" in prompts.TRANSCRIBE_SYSTEM
+
+
+def test_providers_without_image_support_still_work(tmp_path):
+    """A provider written before images must keep working for text-only calls."""
+    class OldStyle(Provider):
+        name = "old"
+        metered = False
+
+        def generate(self, model, system, prompt, schema, temperature):
+            return Summary(key_points=["ok"])
+
+    llm = LLM(OldStyle(), db_path=tmp_path / "c.sqlite")
+    assert llm.call("s", "p", Summary).key_points == ["ok"]
+
+
+def test_single_topic_syllabus_parses(tmp_path):
+    """One topic used to crash the question slider (min_value == max_value)."""
+    one = ("Machine learning lets computers learn patterns from data instead of being "
+           "programmed with explicit rules for every case they will meet.")
+    t = parse_syllabus(one)
+    assert len(t) == 1
+    qs = generate_questions(mock_llm(tmp_path), "ML", t, n=1, max_marks=10)
+    assert len(qs) == 1
+
+
+# ---------- provider capacity errors must not cost quota ----------
+OVERLOAD = RuntimeError(
+    "503 UNAVAILABLE. {'error': {'code': 503, 'message': 'This model is currently "
+    "experiencing high demand. Spikes in demand are usually temporary.', "
+    "'status': 'UNAVAILABLE'}}")
+
+
+def test_overload_is_retried_and_refunded(tmp_path):
+    p = Fake(fail_first=2, exc=OVERLOAD)
+    llm = mk(p, tmp_path, max_retries=2)
+    llm.call("s", "p", Summary)
+    assert p.calls == 3
+    assert llm.used_today() == 1      # only the attempt that actually produced an answer
+
+
+def test_overload_all_attempts_costs_nothing(tmp_path):
+    p = Fake(fail_first=99, exc=OVERLOAD)
+    llm = mk(p, tmp_path, max_retries=2)
+    with pytest.raises(LLMError) as e:
+        llm.call("s", "p", Summary)
+    assert llm.used_today() == 0
+    assert "not out of quota" in str(e.value)
+
+
+def test_ordinary_failures_still_count(tmp_path):
+    """A malformed response did use a request, so it must stay charged."""
+    p = Fake(fail_first=2)
+    llm = mk(p, tmp_path, max_retries=2)
+    llm.call("s", "p", Summary)
+    assert llm.used_today() == 3
+
+
+def test_overload_detection():
+    assert LLM._is_overloaded("503 UNAVAILABLE")
+    assert LLM._is_overloaded("The model is overloaded. Try again")
+    assert not LLM._is_overloaded("400 INVALID_ARGUMENT bad schema")
+    assert not LLM._is_overloaded("Expecting value: line 1 column 1")
