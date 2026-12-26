@@ -143,6 +143,8 @@ class LLM:
         daily_budget: int = 18,
         rpm: float = 4,
         max_retries: int = 2,
+        overload_retries: int = 4,
+        fallback_models: list[str] | None = None,
         sleep: Callable[[float], None] = time.sleep,
         clock: Callable[[], float] = time.monotonic,
         today: Callable[[], str] | None = None,
@@ -152,6 +154,9 @@ class LLM:
         self.daily_budget = daily_budget
         self.min_gap = 60.0 / rpm if rpm else 0.0
         self.max_retries = max_retries
+        # A capacity error is refunded, so waiting it out is free. Only the clock is spent.
+        self.overload_retries = overload_retries
+        self.fallback_models = [m for m in (fallback_models or []) if m and m != self.model]
         self._sleep = sleep
         self._clock = clock
         self._today = today or (lambda: datetime.now(PACIFIC).strftime("%Y-%m-%d"))
@@ -232,8 +237,8 @@ class LLM:
                                 "INVALID_ARGUMENT", "API key not valid"))
 
     # ---- cache --------------------------------------------------------
-    def _key(self, system, prompt, schema, temperature, images=None) -> str:
-        parts = [self.provider.name, self.model, schema.__name__,
+    def _key(self, system, prompt, schema, temperature, images=None, model=None) -> str:
+        parts = [self.provider.name, model or self.model, schema.__name__,
                  str(temperature), system, prompt]
         for b, m in (images or []):
             parts.append(m + ":" + hashlib.sha256(b).hexdigest())
@@ -247,63 +252,86 @@ class LLM:
         generated (it still costs quota, and the new answer replaces the cached one).
         `images` are (bytes, mime_type) pairs sent to a vision-capable model; the same
         picture with the same prompt is cached like any other request."""
-        key = self._key(system, prompt, schema, temperature, images)
-        row = None if force else self.db.execute(
-            "SELECT response FROM cache WHERE key=?", (key,)).fetchone()
-        if row:
-            try:
-                out = schema.model_validate_json(row[0])
-                self.stats["cache_hits"] += 1
-                return out
-            except Exception:
-                pass  # corrupt or schema changed: fall through to a live call
+        models = [self.model] + self.fallback_models
+
+        if not force:
+            for m in models:
+                row = self.db.execute(
+                    "SELECT response FROM cache WHERE key=?",
+                    (self._key(system, prompt, schema, temperature, images, m),)).fetchone()
+                if row:
+                    try:
+                        out = schema.model_validate_json(row[0])
+                        self.stats["cache_hits"] += 1
+                        return out
+                    except Exception:
+                        pass  # corrupt or schema changed: fall through to a live call
 
         last: Exception | None = None
-        for attempt in range(self.max_retries + 1):
-            self._reserve()
-            try:
-                if images:
-                    out = self.provider.generate(self.model, system, prompt, schema,
-                                                 temperature, images=images)
-                else:
-                    # positional-only call, so a provider written before images still works
-                    out = self.provider.generate(self.model, system, prompt, schema,
-                                                 temperature)
-                self.stats["live_calls"] += 1
-                self.db.execute(
-                    "INSERT OR REPLACE INTO cache(key, response, created) VALUES(?,?,?)",
-                    (key, out.model_dump_json(), datetime.now().isoformat()),
-                )
-                self.db.commit()
-                return out
-            except BudgetExceeded:
-                raise
-            except Exception as e:  # rate limit, capacity, bad JSON, network
-                last = e
-                text = str(e)
-                if self._is_fatal(text):
-                    self._refund()  # no quota was used
-                    raise LLMError(f"Request rejected (not retried): {text[:400]}")
-                overloaded = self._is_overloaded(text)
-                if overloaded:
-                    self._refund()  # the model never ran; do not charge the budget
-                if attempt == self.max_retries:
-                    break
-                if "429" in text or "RESOURCE_EXHAUSTED" in text:
-                    if "per day" in text.lower() or "PerDay" in text:
-                        raise BudgetExceeded(f"Provider says daily quota is gone: {text[:200]}")
-                    self._sleep(30 * (attempt + 1))
-                elif overloaded:
-                    self._sleep(10 * (attempt + 1))  # a capacity spike needs longer
-                else:
-                    self._sleep(2 ** (attempt + 1))
+        tried: list[str] = []
+        for model in models:
+            tried.append(model)
+            key = self._key(system, prompt, schema, temperature, images, model)
+            # A busy model is worth waiting out, because those attempts are refunded.
+            budget_of_attempts = self.max_retries + 1
+            attempt = 0
+            overload_used = 0
+            while attempt < budget_of_attempts:
+                self._reserve()
+                try:
+                    if images:
+                        out = self.provider.generate(model, system, prompt, schema,
+                                                     temperature, images=images)
+                    else:
+                        # positional call, so a provider written before images still works
+                        out = self.provider.generate(model, system, prompt, schema,
+                                                     temperature)
+                    self.stats["live_calls"] += 1
+                    if model != self.model:
+                        self.stats["fallback_model"] = model
+                    self.db.execute(
+                        "INSERT OR REPLACE INTO cache(key, response, created) VALUES(?,?,?)",
+                        (key, out.model_dump_json(), datetime.now().isoformat()),
+                    )
+                    self.db.commit()
+                    return out
+                except BudgetExceeded:
+                    raise
+                except Exception as e:  # rate limit, capacity, bad JSON, network
+                    last = e
+                    text = str(e)
+                    if self._is_fatal(text):
+                        self._refund()  # no quota was used
+                        raise LLMError(f"Request rejected (not retried): {text[:400]}")
+                    overloaded = self._is_overloaded(text)
+                    if overloaded:
+                        self._refund()  # the model never ran; do not charge the budget
+                        if overload_used < self.overload_retries:
+                            overload_used += 1
+                            budget_of_attempts += 1  # this attempt cost nothing, so retry free
+                    attempt += 1
+                    if attempt >= budget_of_attempts:
+                        break
+                    if "429" in text or "RESOURCE_EXHAUSTED" in text:
+                        if "per day" in text.lower() or "PerDay" in text:
+                            raise BudgetExceeded(
+                                f"Provider says daily quota is gone: {text[:200]}")
+                        self._sleep(30 * attempt)
+                    elif overloaded:
+                        self._sleep(min(30, 10 * overload_used))
+                    else:
+                        self._sleep(2 ** attempt)
+            if not self._is_overloaded(str(last)):
+                break  # a non-capacity failure will not be fixed by another model
 
         if self._is_overloaded(str(last)):
+            waited = self.overload_retries + self.max_retries + 1
             raise LLMError(
-                f"The model is busy at Google's end, not out of quota: it answered "
-                f"503 UNAVAILABLE on all {self.max_retries + 1} attempts. No requests "
-                f"were charged to your daily budget. Wait a minute and try again, or "
-                f"put a different model name in the sidebar. Details: {str(last)[:200]}")
+                f"Every model tried is busy at the provider's end, not out of quota. "
+                f"Tried {', '.join(tried)} over about {waited} attempts and none answered. "
+                f"No requests were charged to your daily budget. This is a capacity queue, "
+                f"so the fix is time, not settings: try again later, or add fallback model "
+                f"names in the sidebar. Details: {str(last)[:200]}")
         raise LLMError(f"LLM call failed after {self.max_retries + 1} attempts: {last}")
 
 

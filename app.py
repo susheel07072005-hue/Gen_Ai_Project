@@ -35,9 +35,12 @@ def get_db() -> DB:
 
 
 @st.cache_resource
-def _llm(provider: str, model: str, api_key: str | None, budget: int, rpm: float):
+def _llm(provider: str, model: str, api_key: str | None, budget: int, rpm: float,
+         overload_retries: int = 4, fallbacks: str = ""):
     """One LLM per setting, kept across reruns so pacing and stats survive."""
-    return make_llm(provider, model, api_key, daily_budget=budget, rpm=rpm)
+    return make_llm(provider, model, api_key, daily_budget=budget, rpm=rpm,
+                    overload_retries=overload_retries,
+                    fallback_models=[m.strip() for m in fallbacks.split(",") if m.strip()])
 
 
 db = get_db()
@@ -57,6 +60,15 @@ with st.sidebar:
         budget = st.number_input("Daily request budget", 1, 500, 18,
                                  help="The Gemini free tier allows about 20 a day; "
                                       "keeping two spare avoids a hard refusal.")
+        with st.expander("When the model is busy"):
+            overload_retries = st.slider(
+                "Extra tries while busy", 0, 12, 4,
+                help="A 503 is refunded, so these cost no quota — only waiting time. "
+                     "Each wait is up to 30 s.")
+            fallbacks = st.text_input(
+                "Fallback models", "",
+                help="Comma-separated. If the model above stays busy, these are tried "
+                     "in order. Example: gemini-2.5-flash, gemini-3.5-flash")
         key_env = {"gemini": "GEMINI_API_KEY", "claude": "ANTHROPIC_API_KEY"}.get(provider)
         api_key = None
         if key_env and not os.environ.get(key_env):
@@ -65,7 +77,8 @@ with st.sidebar:
 
     def get_llm():
         return _llm(provider, model, api_key or None, int(budget),
-                    4 if provider == "gemini" else 40)
+                    4 if provider == "gemini" else 40,
+                    int(overload_retries), fallbacks.strip())
 
     llm_status = None
     try:

@@ -7,7 +7,7 @@ summarised, matched to the rubric with quoted evidence, scored by code, compared
 ```bash
 pip install -r requirements.txt
 cp .env.example .env        # add GEMINI_API_KEY from aistudio.google.com
-python -m pytest -q         # 47 tests, no quota used
+python -m pytest -q         # 52 tests, no quota used
 streamlit run app.py        # start with Provider = mock, then switch to gemini
 ```
 
@@ -44,8 +44,18 @@ Gemini free tier (as shown in AI Studio): about 20 requests/day, 5/minute per mo
 
 ## When Gemini says 503
 `503 UNAVAILABLE ... high demand` is Google's capacity, not your quota. Those attempts are
-retried with a longer wait and **refunded**, so they do not spend your daily budget, and the
-error says so. Wait a minute, or type a different model name in the sidebar.
+**refunded**, so waiting costs nothing but time.
+
+Under *When the model is busy* in the sidebar:
+
+* **Extra tries while busy** (default 4) — free retries on top of the normal ones, each
+  waiting up to 30 s. Raise it to 12 and one Generate press keeps trying for ~5 minutes.
+* **Fallback models** — comma-separated names tried in order once the first stays busy,
+  e.g. `gemini-2.5-flash, gemini-3.5-flash`. A fallback answer is cached under the model
+  that actually produced it, and `llm.stats["fallback_model"]` records which one.
+
+Only capacity errors trigger a fallback. A wrong model name or a bad key fails straight
+away without burning retries.
 
 ## Request cost
 | Action | Requests |

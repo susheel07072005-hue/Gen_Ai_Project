@@ -502,3 +502,70 @@ def test_overload_detection():
     assert LLM._is_overloaded("The model is overloaded. Try again")
     assert not LLM._is_overloaded("400 INVALID_ARGUMENT bad schema")
     assert not LLM._is_overloaded("Expecting value: line 1 column 1")
+
+
+# ---------- patience and fallback when a model is busy ----------
+def test_busy_model_is_waited_out_for_free(tmp_path):
+    """A 503 is refunded, so the wrapper keeps trying without spending budget."""
+    p = Fake(fail_first=5, exc=OVERLOAD)
+    llm = mk(p, tmp_path, max_retries=2, overload_retries=4)
+    llm.call("s", "p", Summary)
+    assert p.calls == 6            # 5 busy answers, then one that worked
+    assert llm.used_today() == 1   # only the attempt that produced an answer
+
+
+def test_overload_retries_are_bounded(tmp_path):
+    p = Fake(fail_first=99, exc=OVERLOAD)
+    llm = mk(p, tmp_path, max_retries=2, overload_retries=3)
+    with pytest.raises(LLMError) as e:
+        llm.call("s", "p", Summary)
+    assert p.calls == 6            # 3 base attempts + 3 free retries
+    assert llm.used_today() == 0
+    assert "capacity queue" in str(e.value)
+
+
+class _PerModel(Provider):
+    """Busy on every model except the one named."""
+    name = "permodel"
+    metered = False
+
+    def __init__(self, works):
+        self.works, self.seen = works, []
+
+    def generate(self, model, system, prompt, schema, temperature):
+        self.seen.append(model)
+        if model != self.works:
+            raise OVERLOAD
+        return Summary(key_points=[model])
+
+
+def test_falls_back_to_another_model_when_the_first_is_busy(tmp_path):
+    p = _PerModel(works="gemini-2.5-flash")
+    llm = LLM(p, model="gemini-3.8-flash", db_path=tmp_path / "c.sqlite",
+              max_retries=0, overload_retries=1,
+              fallback_models=["gemini-2.5-flash"], sleep=lambda s: None)
+    out = llm.call("s", "p", Summary)
+    assert out.key_points == ["gemini-2.5-flash"]
+    assert llm.stats["fallback_model"] == "gemini-2.5-flash"
+    assert "gemini-3.8-flash" in p.seen and "gemini-2.5-flash" in p.seen
+
+
+def test_fallback_answer_is_cached_under_its_own_model(tmp_path):
+    p = _PerModel(works="gemini-2.5-flash")
+    llm = LLM(p, model="gemini-3.8-flash", db_path=tmp_path / "c.sqlite",
+              max_retries=0, overload_retries=1,
+              fallback_models=["gemini-2.5-flash"], sleep=lambda s: None)
+    llm.call("s", "p", Summary)
+    before = len(p.seen)
+    llm.call("s", "p", Summary)          # second time: straight from cache
+    assert len(p.seen) == before and llm.stats["cache_hits"] == 1
+
+
+def test_a_real_error_does_not_trigger_fallback(tmp_path):
+    """Only capacity errors should make us try another model."""
+    p = Fake(fail_first=99)              # generic RuntimeError("boom")
+    llm = LLM(p, model="a", db_path=tmp_path / "c.sqlite", max_retries=1,
+              fallback_models=["b", "c"], sleep=lambda s: None)
+    with pytest.raises(LLMError):
+        llm.call("s", "p", Summary)
+    assert p.calls == 2                  # model "a" only, never b or c
